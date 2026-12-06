@@ -14,13 +14,13 @@
 
 import asyncio
 import datetime
+import json
 import logging
 from logging.handlers import RotatingFileHandler
-import math
 import os
+import urllib.request
 from zoneinfo import ZoneInfo
 
-import python_weather
 import colorbrewer
 from astral import LocationInfo
 from astral.sun import sun
@@ -35,6 +35,15 @@ logging.basicConfig(level=logging.INFO,
                         RotatingFileHandler("binary-clock.log", maxBytes=40000, backupCount=5),
                         logging.StreamHandler()
                     ])
+
+WEATHER_URL = "https://wttr.in/Oakland?format=j1"
+UPDATE_SECONDS = 900
+
+# Push a phone notification via ntfy.sh after this many failed or degraded
+# updates in a row (4 x 15 min = 1 hour). The topic comes from the environment
+# so it stays out of the repo; alerts are skipped when it is unset.
+NTFY_TOPIC = os.environ.get("NTFY_TOPIC")
+ALERT_AFTER_FAILURES = 4
 
 LOWER_TEMP_BOUND = 30.0
 UPPER_TEMP_BOUND = 90.0
@@ -110,7 +119,8 @@ MOON_PHASES = {"NEW_MOON" : 0,
     "WANING_CRESCENT": 7}
 
 
-# weatherIndex buckets for the Pixelblaze pattern, keyed by wttr.in / python_weather Kind code.
+# weatherIndex buckets for the Pixelblaze pattern, keyed by wttr.in weatherCode.
+# Codes not listed here send -1 (unknown) and are reported as a problem.
 WEATHER_KIND = {
     # 0: sunny
     113: 0,
@@ -132,6 +142,100 @@ WEATHER_KIND = {
 }
 
 
+def fetch_weather():
+    """Raw wttr.in JSON. Raises on network errors or a body that isn't JSON."""
+    request = urllib.request.Request(WEATHER_URL, headers={"User-Agent": "binary-clock"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.loads(response.read())
+
+
+def parse_weather(data, now):
+    """Pull out only the fields the clock uses, each independently.
+
+    Returns (weather, problems). A missing or unexpected field leaves its value
+    as None (or -1 for weatherIndex) and adds a line to problems, so the rest
+    of the update still goes through."""
+    problems = []
+    weather = {"high_f": None, "moon_index": None, "weather_index": -1,
+               "forecast_label": None, "description": None}
+
+    days = data.get("weather") if isinstance(data, dict) else None
+    if not days:
+        problems.append("no daily forecasts in response")
+        return weather, problems
+
+    try:
+        weather["high_f"] = float(days[0]["maxtempF"])
+    except (KeyError, TypeError, ValueError) as e:
+        problems.append(f"high temperature unreadable: {e!r}")
+
+    try:
+        phase = days[0]["astronomy"][0]["moon_phase"].strip().upper().replace(" ", "_")
+        if phase in MOON_PHASES:
+            weather["moon_index"] = MOON_PHASES[phase]
+        else:
+            problems.append(f"unknown moon phase {phase!r}")
+    except (KeyError, IndexError, TypeError, AttributeError) as e:
+        problems.append(f"moon phase unreadable: {e!r}")
+
+    # Forecast for ~6 hours from now: wttr.in gives 3-hourly slots per day,
+    # with time as "0", "300", ... "2100".
+    target = now + datetime.timedelta(hours=6)
+    chosen = None
+    for day in days:
+        try:
+            if datetime.date.fromisoformat(day["date"]) < target.date():
+                continue
+            for slot in day["hourly"]:
+                if datetime.date.fromisoformat(day["date"]) > target.date() or int(slot["time"]) // 100 >= target.hour:
+                    chosen = (day["date"], slot)
+                    break
+        except (KeyError, TypeError, ValueError) as e:
+            problems.append(f"hourly forecast unreadable: {e!r}")
+            break
+        if chosen:
+            break
+    if chosen is None:
+        problems.append("no hourly forecast for 6 hours from now")
+        return weather, problems
+
+    date, slot = chosen
+    try:
+        code = int(slot["weatherCode"])
+        weather["description"] = f"{code} {slot.get('weatherDesc', [{}])[0].get('value', '?').strip()}"
+        weather["forecast_label"] = f"{date} @ {int(slot['time']) // 100:02d}:00"
+        if code in WEATHER_KIND:
+            weather["weather_index"] = WEATHER_KIND[code]
+        else:
+            problems.append(f"unknown weather code {weather['description']}; add it to WEATHER_KIND")
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError) as e:
+        problems.append(f"weather code unreadable: {e!r}")
+    return weather, problems
+
+
+def notify(message):
+    """Best-effort phone notification; never raises."""
+    if not NTFY_TOPIC:
+        return
+    try:
+        request = urllib.request.Request(f"https://ntfy.sh/{NTFY_TOPIC}", data=message.encode(),
+                                         headers={"Title": "Binary clock"})
+        urllib.request.urlopen(request, timeout=15).close()
+    except Exception:
+        logger.exception("Could not send notification")
+
+
+def temperature_rgb(high_f):
+    """RdBu colour (0-255 strings) for today's high temperature."""
+    temp_bucket = -max(0, min(10, int((high_f - LOWER_TEMP_BOUND) /
+                                      (UPPER_TEMP_BOUND - LOWER_TEMP_BOUND) * 10))) + 10
+    color = colorbrewer.diverging["RdBu"][11][temp_bucket]
+    red = color.split(",")[0].split("(")[1]
+    green = color.split(",")[1]
+    blue = color.split(",")[2].split(")")[0]
+    return red, green, blue
+
+
 async def get_weather() -> None:
     pixelblazes = list(Pixelblaze.EnumerateAddresses(timeout=5000))
     clock_ipaddress = None
@@ -146,69 +250,61 @@ async def get_weather() -> None:
     if clock_ipaddress is None:
         logger.info("Rebooting due to rafa_binary_clock not found on the network")
         #os.system("sudo reboot")
+
+    pattern_name = "binary clock - shooting star"
+    failures = 0
+    alerted = False
     while True:
-        async with python_weather.Client(unit=python_weather.IMPERIAL) as client:
+        now = datetime.datetime.now(TZ)
+        # Brightness needs only the clock and astral, so it is set every
+        # cycle even when the weather can't be fetched.
+        brightness = seasonal_brightness(LOC, TZ, now)
+        logger.info(f"\tBrightness: {brightness:.2f}")
+
+        weather, problems = None, []
+        try:
+            logger.info("Getting weather update...")
+            data = await asyncio.to_thread(fetch_weather)
+            weather, problems = parse_weather(data, now)
+        except Exception as e:
+            logger.exception("Weather fetch failed")
+            problems = [f"fetch failed: {e!r}"]
+        for problem in problems:
+            logger.warning(f"\tWeather problem: {problem}")
+        if weather:
+            logger.info(f"\tForecast for: {weather['forecast_label']}: {weather['description']}")
+            logger.info(f"\tHigh: {weather['high_f']}  Moon index: {weather['moon_index']}  "
+                        f"Weather index: {weather['weather_index']}")
+
+        with Pixelblaze(clock_ipaddress) as pb:
+            logger.info(f"\tSetting parameters for: {clock_ipaddress}")
             try:
-                brightness = seasonal_brightness(LOC, TZ, datetime.datetime.now(TZ))
+                pb.setActivePatternByName(pattern_name)
+                pb.setBrightnessSlider(brightness)
+                if weather and weather["high_f"] is not None:
+                    red, green, blue = temperature_rgb(weather["high_f"])
+                    pb.setActiveControls({"sliderTempRed": float(red) / 256.0})
+                    pb.setActiveControls({"sliderTempGreen": float(green) / 256.0})
+                    pb.setActiveControls({"sliderTempBlue": float(blue) / 256.0})
+                if weather and weather["moon_index"] is not None:
+                    pb.setActiveVariables({"moonIndex": float(weather["moon_index"])})
+                if weather:
+                    pb.setActiveVariables({"weatherIndex": float(weather["weather_index"])})
+            except Exception:
+                logger.exception("Exception during setting variables")
+                os.system("sudo reboot")
 
-                logger.info("Getting weather update...")
-                # weather = await client.get('San+Luis+Obispo')
-                weather = await client.get('Oakland')
-
-                hour = datetime.datetime.now().time().hour
-                current_daily_forecast = None
-                current_forecast = None
-                for forecast in weather.daily_forecasts[0].hourly_forecasts:
-                    if forecast.time.hour >= hour + 6:
-                        current_daily_forecast = weather.daily_forecasts[0]
-                        current_forecast = forecast
-                        break
-                if not current_forecast:
-                    for forecast in weather.daily_forecasts[1].hourly_forecasts:
-                        if forecast.time.hour >= hour - 18:
-                            current_daily_forecast = weather.daily_forecasts[1]
-                            current_forecast = forecast
-                            break
-                if not current_forecast:
-                    logger.info(f"\tCurrent forecast logic failed")
-                    current_daily_forecast = weather.daily_forecasts[0]
-                    current_forecast = weather.daily_forecasts[0].hourly_forecasts[0]
-                logger.info(f"\tForecast for: {current_daily_forecast.date.strftime('%Y-%m-%d')} @ {current_forecast.time.strftime('%H:%M')}")
-
-                temp_bucket = -max(0, min(10, int((weather.daily_forecasts[0].highest_temperature - LOWER_TEMP_BOUND) /
-                                                  (UPPER_TEMP_BOUND - LOWER_TEMP_BOUND) * 10))) + 10
-                color = colorbrewer.diverging["RdBu"][11][temp_bucket]
-                red = color.split(",")[0].split("(")[1]
-                green = color.split(",")[1]
-                blue = color.split(",")[2].split(")")[0]
-                pattern_name = "binary clock - shooting star"
-                logger.info(f"\tPattern name: {pattern_name}")
-                logger.info(f"\tMoon phase: {weather.daily_forecasts[0].moon_phase.name}")
-                logger.info(f"\tToday Weather: {weather.daily_forecasts[0].hourly_forecasts[4].kind.name}")
-                logger.info(f"\tTomorrow Weather: {weather.daily_forecasts[1].hourly_forecasts[4].kind.name}")
-                logger.info(f"\tWeather in 6 Hours: {current_forecast.kind.name}")
-                logger.info(f"\tBrightness: {brightness:.2f}")
-                with Pixelblaze(clock_ipaddress) as pb:
-                    logger.info(f"\tSetting parameters for: {ipAddress}")
-                    try:
-                        pb.setActivePatternByName(pattern_name)
-                        pb.setActiveControls({"sliderTempRed": float(red) / 256.0})
-                        pb.setActiveControls({"sliderTempGreen": float(green) / 256.0})
-                        pb.setActiveControls({"sliderTempBlue": float(blue) / 256.0})
-                        pb.setActiveVariables({"moonIndex": float(MOON_PHASES[weather.daily_forecasts[0].moon_phase.name])})
-                        pb.setBrightnessSlider(brightness)
-                        if current_forecast.kind.value in WEATHER_KIND:
-                            pb.setActiveVariables({"weatherIndex": float(WEATHER_KIND[current_forecast.kind.value])})
-                        else:
-                            pb.setActiveVariables({"weatherIndex": -1.0})
-                    except Exception as e:
-                        logger.info(f"Exception during setting variables {e}")
-                        os.system("sudo reboot")
-                logger.info("Complete")
-            except Exception as e:
-                logger.info(f"Exception during setting weather and variables {e}")
-                #os.system("sudo reboot")
-            await asyncio.sleep(900)
+        if problems:
+            failures += 1
+            if failures >= ALERT_AFTER_FAILURES and not alerted:
+                notify(f"Weather updates failing for {failures * UPDATE_SECONDS // 60} min: {problems[0]}")
+                alerted = True
+        else:
+            if alerted:
+                notify("Weather updates working again")
+            failures, alerted = 0, False
+            logger.info("Complete")
+        await asyncio.sleep(UPDATE_SECONDS)
 
 
 if __name__ == '__main__':
