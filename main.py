@@ -18,9 +18,12 @@ import logging
 from logging.handlers import RotatingFileHandler
 import math
 import os
+from zoneinfo import ZoneInfo
 
 import python_weather
 import colorbrewer
+from astral import LocationInfo
+from astral.sun import sun
 from pixelblaze import Pixelblaze
 
 FORMAT = "%(asctime)s-%(module)s-%(lineno)d-%(message)s"
@@ -36,6 +39,66 @@ logging.basicConfig(level=logging.INFO,
 LOWER_TEMP_BOUND = 30.0
 UPPER_TEMP_BOUND = 90.0
 
+# Twilight location for brightness ramps (Oakland, CA — matches the weather
+# location). astral handles DST and the exact longitude offset.
+TZ = ZoneInfo("America/Los_Angeles")
+LOC = LocationInfo(latitude=37.80, longitude=-122.27, timezone=str(TZ))
+
+# Brightness curve endpoints. Seasonality only shifts *when* the ramps happen,
+# not how bright the ends are.
+NIGHT_BRIGHTNESS = 0.04  # floor, deep night
+DAY_BRIGHTNESS = 0.25    # plateau, full daylight
+BRIGHTNESS_GAMMA = 1.0   # set ~2.2 for perceptual smoothing of the low end
+
+# Cache of today's twilight times so the astronomy runs once per day, not per frame.
+_sun_cache = {}
+
+
+def smoothstep(a, b, x):
+    """Hermite ramp from 0 at x<=a to 1 at x>=b."""
+    if a == b:
+        return 0.0 if x < a else 1.0
+    t = max(0.0, min(1.0, (x - a) / (b - a)))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _hours(dt):
+    """Fractional hours-of-day for a datetime."""
+    return dt.hour + dt.minute / 60.0 + dt.second / 3600.0
+
+
+def sun_today(loc, tz, day):
+    """(dawn, sunrise, sunset, dusk) in fractional hours for `day`, cached per day.
+
+    Returns None at high latitudes where the sun never crosses the relevant
+    angle and astral cannot compute twilight (polar day/night)."""
+    if day not in _sun_cache:
+        _sun_cache.clear()
+        try:
+            s = sun(loc.observer, date=day, tzinfo=tz)
+        except ValueError:
+            # No dawn/dusk today (far enough toward a pole) — fall back upstream.
+            return None
+        _sun_cache[day] = (_hours(s["dawn"]), _hours(s["sunrise"]),
+                           _hours(s["sunset"]), _hours(s["dusk"]))
+    return _sun_cache[day]
+
+
+def seasonal_brightness(loc, tz, now):
+    """Brightness for `now`, ramping up over dawn→sunrise and down over sunset→dusk.
+
+    Civil twilight *is* the transition period, so the ramps line up with the
+    sky getting light and dark. The bright window widens in summer and narrows
+    in winter automatically as the twilight times shift with the date."""
+    times = sun_today(loc, tz, now.date())
+    if times is None:
+        # Polar day/night — hold the night floor rather than guessing.
+        return NIGHT_BRIGHTNESS ** BRIGHTNESS_GAMMA
+    dawn, sunrise, sunset, dusk = times
+    t = _hours(now)
+    day_factor = smoothstep(dawn - 2, sunrise + 2, t) * (1.0 - smoothstep(sunset - 2, dusk + 2, t))
+    return (NIGHT_BRIGHTNESS + (DAY_BRIGHTNESS - NIGHT_BRIGHTNESS) * day_factor) ** BRIGHTNESS_GAMMA
+
 moonIndex = 2
 MOON_PHASES = {"NEW_MOON" : 0,
     "WAXING_CRESCENT": 1,
@@ -47,51 +110,26 @@ MOON_PHASES = {"NEW_MOON" : 0,
     "WANING_CRESCENT": 7}
 
 
-# SUNNY: 0
-# PARTLY CLOUDY: 1
-# CLOUDY: 2
-# VERY CLOUDY, FOG: 3
-# LIGHT SHOWERS, LIGHT_SLEET_SHOWERS, LIGHT_SLEET, THUNDERY_SHOWERS, LIGHT_RAIN, HEAVY_SHOWERS, HEAVY_RAIN, THUNDERY_HEAVY_RAIN: 4
-# LIGHT_SNOW, HEAVY_SNOW, LIGHT_SNOW_SHOWERS, HEAVY_SNOW_SHOWER, THUNDERY_SNOW_SHOWERS: 5
-# From: python_weather
-# SUNNY = 113
-# PARTLY_CLOUDY = 116
-# CLOUDY = 119
-# VERY_CLOUDY = 122
-# FOG = 143
-# LIGHT_SHOWERS = 176
-# LIGHT_SLEET_SHOWERS = 179
-# LIGHT_SLEET = 182
-# THUNDERY_SHOWERS = 200
-# LIGHT_SNOW = 227
-# HEAVY_SNOW = 230
-# LIGHT_RAIN = 266
-# HEAVY_SHOWERS = 299
-# HEAVY_RAIN = 302
-# LIGHT_SNOW_SHOWERS = 323
-# HEAVY_SNOW_SHOWERS = 335
-# THUNDERY_HEAVY_RAIN = 389
-# THUNDERY_SNOW_SHOWERS = 392
-
-
-WEATHER_KIND = {113: 0,
-                116: 1,
-                119: 2,
-                122: 3,
-                143: 3,
-                176: 4,
-                179: 4,
-                182: 4,
-                200: 4,
-                266: 4,
-                299: 4,
-                302: 4,
-                389: 4,
-                227: 5,
-                230: 5,
-                323: 5,
-                335: 5,
-                392: 5}
+# weatherIndex buckets for the Pixelblaze pattern, keyed by wttr.in / python_weather Kind code.
+WEATHER_KIND = {
+    # 0: sunny
+    113: 0,
+    # 1: partly cloudy
+    116: 1,
+    # 2: cloudy
+    119: 2,
+    # 3: overcast, haze, smoke, dust, mist, fog
+    122: 3, 125: 3, 128: 3, 131: 3, 134: 3, 137: 3, 140: 3, 143: 3, 146: 3,
+    149: 3, 152: 3, 155: 3, 158: 3, 161: 3, 248: 3, 260: 3,
+    # 4: drizzle, rain, sleet, ice pellets, thundery rain
+    176: 4, 182: 4, 185: 4, 200: 4, 263: 4, 266: 4, 281: 4, 284: 4, 293: 4,
+    296: 4, 299: 4, 302: 4, 305: 4, 308: 4, 311: 4, 314: 4, 317: 4, 320: 4,
+    350: 4, 353: 4, 356: 4, 359: 4, 362: 4, 365: 4, 374: 4, 377: 4, 386: 4,
+    389: 4,
+    # 5: snow, blizzard, thundery snow
+    179: 5, 227: 5, 230: 5, 323: 5, 326: 5, 329: 5, 332: 5, 335: 5, 338: 5,
+    368: 5, 371: 5, 392: 5, 395: 5,
+}
 
 
 async def get_weather() -> None:
@@ -107,12 +145,12 @@ async def get_weather() -> None:
                 break
     if clock_ipaddress is None:
         logger.info("Rebooting due to rafa_binary_clock not found on the network")
-        os.system("sudo reboot")
+        #os.system("sudo reboot")
     while True:
         async with python_weather.Client(unit=python_weather.IMPERIAL) as client:
             try:
-                now = datetime.datetime.now()
-                brightness = (-math.cos((now.hour + (now.minute / 60.0)) / 24.0 * 2.0 * math.pi) + 1.0) / 2.0 * 0.30 + 0.04
+                brightness = seasonal_brightness(LOC, TZ, datetime.datetime.now(TZ))
+
                 logger.info("Getting weather update...")
                 # weather = await client.get('San+Luis+Obispo')
                 weather = await client.get('Oakland')

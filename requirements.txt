@@ -1,2 +1,3 @@
 pixelblaze-client
-python-weather
+python-weather>=2.2.8
+astral
