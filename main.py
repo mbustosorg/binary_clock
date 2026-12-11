@@ -22,6 +22,7 @@ import urllib.request
 from zoneinfo import ZoneInfo
 
 import colorbrewer
+import websocket
 from astral import LocationInfo
 from astral.sun import sun
 from pixelblaze import Pixelblaze
@@ -39,8 +40,11 @@ logging.basicConfig(level=logging.INFO,
 WEATHER_URL = "https://wttr.in/Oakland?format=j1"
 UPDATE_SECONDS = 900
 
+CLOCK_NAME = "rafa_binary_clock"
+PATTERN_NAME = "binary clock - shooting star"
+
 # Push a phone notification via ntfy.sh after this many failed or degraded
-# updates in a row (4 x 15 min = 1 hour). The topic comes from the environment
+# updates (weather or Pixelblaze) in a row (4 x 15 min = 1 hour). The topic comes from the environment
 # so it stays out of the repo; alerts are skipped when it is unset.
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC")
 ALERT_AFTER_FAILURES = 4
@@ -236,22 +240,123 @@ def temperature_rgb(high_f):
     return red, green, blue
 
 
-async def get_weather() -> None:
-    pixelblazes = list(Pixelblaze.EnumerateAddresses(timeout=5000))
-    clock_ipaddress = None
-    for ipAddress in pixelblazes:
-        with Pixelblaze(ipAddress) as pb:
-            logger.info(f"Checking to see if '{ipAddress}' is the correct one...")
-            config = pb.getConfigSettings()
-            if config["name"] == "rafa_binary_clock":
-                clock_ipaddress = ipAddress
-                logger.info(f"Found rafa_binary_clock at '{clock_ipaddress}'")
-                break
-    if clock_ipaddress is None:
-        logger.info("Rebooting due to rafa_binary_clock not found on the network")
-        #os.system("sudo reboot")
+class PixelblazeClient:
+    """Minimal websocket client for the few commands the clock needs.
 
-    pattern_name = "binary clock - shooting star"
+    pixelblaze-client (1.1.7 and 1.1.8) crashes with "No active exception to
+    reraise" when a Pixelblaze on firmware 4.0 sends message types it doesn't
+    know. This sends the same JSON commands and ignores any message it isn't
+    waiting for."""
+
+    PROGRAM_LIST = 7     # binary message type for listPrograms replies
+    FRAME_LAST = 4       # binary frame flag: last frame of a message
+
+    def __init__(self, ip, timeout=5):
+        self.ip = ip
+        self.ws = websocket.create_connection(f"ws://{ip}:81", timeout=timeout)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.ws.close()
+
+    def send(self, command):
+        self.ws.send(json.dumps(command))
+
+    def _receive_until(self, done, seconds):
+        """Read frames until done(opcode, data) returns a value, or time runs out."""
+        deadline = datetime.datetime.now() + datetime.timedelta(seconds=seconds)
+        while datetime.datetime.now() < deadline:
+            try:
+                opcode, data = self.ws.recv_data()
+            except websocket.WebSocketTimeoutException:
+                continue
+            result = done(opcode, data)
+            if result is not None:
+                return result
+        raise TimeoutError(f"no reply from Pixelblaze at {self.ip}")
+
+    def config(self):
+        self.send({"getConfig": True})
+
+        def is_config(opcode, data):
+            if opcode == websocket.ABNF.OPCODE_TEXT and data.startswith(b'{"name"'):
+                return json.loads(data)
+        return self._receive_until(is_config, 10)
+
+    def pattern_id(self, name):
+        self.send({"listPrograms": True})
+        listing = bytearray()
+
+        def is_last_listing_frame(opcode, data):
+            if opcode == websocket.ABNF.OPCODE_BINARY and len(data) >= 2 and data[0] == self.PROGRAM_LIST:
+                listing.extend(data[2:])
+                if data[1] & self.FRAME_LAST:
+                    return True
+        self._receive_until(is_last_listing_frame, 10)
+        for line in listing.decode(errors="replace").splitlines():
+            pattern_id, _, pattern_name = line.partition("\t")
+            if pattern_name == name:
+                return pattern_id
+        raise LookupError(f"pattern {name!r} not found on Pixelblaze at {self.ip}")
+
+    def set_pattern(self, pattern_id):
+        self.send({"activeProgramId": pattern_id, "save": False})
+
+        # Wait for the switch so the controls below apply to the new pattern.
+        def is_active(opcode, data):
+            if opcode == websocket.ABNF.OPCODE_TEXT and data.startswith(b'{"activeProgram"'):
+                return True
+        self._receive_until(is_active, 5)
+
+    def set_brightness(self, brightness):
+        self.send({"brightness": max(0.0, min(1.0, brightness)), "save": False})
+
+    def set_controls(self, controls):
+        self.send({"setControls": controls, "save": False})
+
+    def set_variables(self, variables):
+        self.send({"setVars": variables})
+
+
+def find_clock():
+    """IP of the Pixelblaze named CLOCK_NAME, or None. Never raises."""
+    try:
+        addresses = list(Pixelblaze.EnumerateAddresses(timeout=5000))
+    except Exception:
+        logger.exception("Pixelblaze discovery failed")
+        return None
+    for ip in addresses:
+        logger.info(f"Checking to see if '{ip}' is the correct one...")
+        try:
+            with PixelblazeClient(ip) as pb:
+                if pb.config().get("name") == CLOCK_NAME:
+                    logger.info(f"Found {CLOCK_NAME} at '{ip}'")
+                    return ip
+        except Exception as e:
+            logger.warning(f"\tCould not read config from '{ip}': {e!r}")
+    logger.warning(f"{CLOCK_NAME} not found among {addresses}")
+    return None
+
+
+def update_clock(ip, brightness, weather):
+    with PixelblazeClient(ip) as pb:
+        pb.set_pattern(pb.pattern_id(PATTERN_NAME))
+        pb.set_brightness(brightness)
+        if weather and weather["high_f"] is not None:
+            red, green, blue = temperature_rgb(weather["high_f"])
+            pb.set_controls({"sliderTempRed": float(red) / 256.0,
+                             "sliderTempGreen": float(green) / 256.0,
+                             "sliderTempBlue": float(blue) / 256.0})
+        if weather and weather["moon_index"] is not None:
+            pb.set_variables({"moonIndex": float(weather["moon_index"])})
+        if weather:
+            pb.set_variables({"weatherIndex": float(weather["weather_index"])})
+
+
+async def get_weather() -> None:
+    clock_ip = None
     failures = 0
     alerted = False
     while True:
@@ -276,32 +381,27 @@ async def get_weather() -> None:
             logger.info(f"\tHigh: {weather['high_f']}  Moon index: {weather['moon_index']}  "
                         f"Weather index: {weather['weather_index']}")
 
-        with Pixelblaze(clock_ipaddress) as pb:
-            logger.info(f"\tSetting parameters for: {clock_ipaddress}")
+        if clock_ip is None:
+            clock_ip = await asyncio.to_thread(find_clock)
+        if clock_ip is None:
+            problems.append(f"{CLOCK_NAME} not found on the network")
+        else:
+            logger.info(f"\tSetting parameters for: {clock_ip}")
             try:
-                pb.setActivePatternByName(pattern_name)
-                pb.setBrightnessSlider(brightness)
-                if weather and weather["high_f"] is not None:
-                    red, green, blue = temperature_rgb(weather["high_f"])
-                    pb.setActiveControls({"sliderTempRed": float(red) / 256.0})
-                    pb.setActiveControls({"sliderTempGreen": float(green) / 256.0})
-                    pb.setActiveControls({"sliderTempBlue": float(blue) / 256.0})
-                if weather and weather["moon_index"] is not None:
-                    pb.setActiveVariables({"moonIndex": float(weather["moon_index"])})
-                if weather:
-                    pb.setActiveVariables({"weatherIndex": float(weather["weather_index"])})
-            except Exception:
+                await asyncio.to_thread(update_clock, clock_ip, brightness, weather)
+            except Exception as e:
                 logger.exception("Exception during setting variables")
-                os.system("sudo reboot")
+                problems.append(f"could not update Pixelblaze: {e!r}")
+                clock_ip = None  # look for it again next cycle, in case its address changed
 
         if problems:
             failures += 1
             if failures >= ALERT_AFTER_FAILURES and not alerted:
-                notify(f"Weather updates failing for {failures * UPDATE_SECONDS // 60} min: {problems[0]}")
+                notify(f"Clock updates failing for {failures * UPDATE_SECONDS // 60} min: {problems[0]}")
                 alerted = True
         else:
             if alerted:
-                notify("Weather updates working again")
+                notify("Clock updates working again")
             failures, alerted = 0, False
             logger.info("Complete")
         await asyncio.sleep(UPDATE_SECONDS)

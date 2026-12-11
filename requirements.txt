@@ -1,2 +1,3 @@
 pixelblaze-client
 astral
+websocket-client
